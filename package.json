@@ -1,0 +1,14 @@
+{
+  "name": "opencode-plugin-session-info",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Session details and worker monitoring for OpenCode Desktop",
+  "license": "UNLICENSED",
+  "type": "module",
+  "exports": {
+    "./gui-experimental": "./rune/plugin.toml"
+  },
+  "files": [
+    "rune"
+  ]
+}
