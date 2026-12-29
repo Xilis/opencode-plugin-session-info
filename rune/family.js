@@ -93,7 +93,7 @@ function createFamily(ctx, activity) {
   for (const name of [
     "created", "deleted", "usage.updated", "execution.", "inbox.delivered", "revert.committed",
     "renamed", "model.selected", "agent.selected", "metadata.updated",
-  ]) Server.OnEvent(`session.${name}`, { server: "*" }).Connect(update)
+  ]) activity.sessionEvent(name).Connect(update)
 
   function retry() {
     epoch++

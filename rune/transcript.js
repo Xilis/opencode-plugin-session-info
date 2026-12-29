@@ -163,7 +163,7 @@ function createTranscript(ctx, activity) {
     if (!events) events = [
       "text.", "tool.", "step.started", "step.failed", "shell.",
       "execution.", "inbox.delivered", "revert.committed", "deleted",
-    ].map((prefix) => Server.OnEvent(`session.${prefix}`, { server: "*" }))
+    ].map(activity.sessionEvent)
     state.events = events.map((signal) => signal.Connect((event) => receive(state, event)))
     state.connection = Server.Connected.Connect((up) => {
       if (selected === state && up) refresh(state)

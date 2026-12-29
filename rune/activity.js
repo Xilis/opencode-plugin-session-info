@@ -37,6 +37,15 @@ function key(server, id) {
 function createActivity(ctx) {
   const changed = ctx.CreateSignal()
   const clocks = new Map()
+  const Server = ctx.GetService("Server")
+  // Desktop only lists the origin server for a remote plugin. Leave those
+  // subscriptions unqualified so the host binds them to that server.
+  const local = ctx.GetService("Servers").List().some((s) => s.key === "local" && s.isLocal)
+
+  function sessionEvent(name) {
+    const prefix = `session.${name}`
+    return local ? Server.OnEvent(prefix, { server: "*" }) : Server.OnEvent(prefix)
+  }
 
   function time(server, info) {
     const raw = info?.time
@@ -110,20 +119,19 @@ function createActivity(ctx) {
   // Rune 2.6.1 drops envelope.created. Its SSE parser copies it to
   // data.eventCreated only for selected events. Avoid materializing untimed
   // token deltas and tool metadata in the plugin VM.
-  const Server = ctx.GetService("Server")
-  for (const prefix of [
-    "session.execution.",
-    "session.step.started",
-    "session.step.first-token",
-    "session.step.streamed",
-    "session.shell.",
-    "session.deleted",
-    "session.revert.committed",
+  for (const name of [
+    "execution.",
+    "step.started",
+    "step.first-token",
+    "step.streamed",
+    "shell.",
+    "deleted",
+    "revert.committed",
   ]) {
-    Server.OnEvent(prefix, { server: "*" }).Connect(onEvent)
+    sessionEvent(name).Connect(onEvent)
   }
 
-  return { time, observe, messageTime, version: () => changed.Version() }
+  return { sessionEvent, time, observe, messageTime, version: () => changed.Version() }
 }
 
 module.exports = { createActivity }
