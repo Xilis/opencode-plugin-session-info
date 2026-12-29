@@ -5,6 +5,7 @@ const { createFamily } = require("./family")
 const { createPanel } = require("./panel")
 const { createTranscript } = require("./transcript")
 const { registerNavigation } = require("./navigation")
+const { registerArchive } = require("./archive")
 
 const tab = "session-info"
 const title = "Session info"
@@ -77,6 +78,7 @@ module.exports = plugin.defineWindow((ctx) => {
   })
 
   registerNavigation(ctx, activity)
+  registerArchive(ctx)
 
   // RoutedChanged can also report metadata loading or a move. A manual close
   // lasts for the rest of the visit, including a change to the preference.

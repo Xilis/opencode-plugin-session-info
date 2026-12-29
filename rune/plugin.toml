@@ -1,9 +1,10 @@
 id = "opencode-plugin-session-info"
 name = "Session info"
 version = "0.2.0"
-contract = "1.21"
-description = "Inspect session activity and worker conversations, and browse projects and worktrees."
+contract = "1.23"
+description = "Inspect session activity and worker conversations, browse projects and worktrees, and archive sessions."
 entry = "init.js"
+capabilities = ["server-write"]
 
 [[stores]]
 name = "prefs"
