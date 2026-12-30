@@ -35,5 +35,22 @@ open session, choose **Archive session** in the command palette. Archiving
 affects every device connected to that session's server. Desktop's **Hide**
 option stays local to this device.
 
+If an archived session still appears in **Pinned**, choose **Unpin** on
+each device where it remains pinned.
+
 To show the panel whenever you enter a session, turn on **Automatically
 open Session info** in **Settings > Preferences > Session info**.
+
+## Upstream tracking
+
+- [Issue #76334](https://github.com/anomalyco/opencode/issues/76334)
+  requests one-click archiving in Desktop.
+- [PR #76917](https://github.com/anomalyco/opencode/pull/76917)
+  proposes a native Archive action that also unpins the session.
+- [Issue #70959](https://github.com/anomalyco/opencode/issues/70959)
+  proposes opt-in sync for pins, tabs, and sidebar groups across devices.
+
+Before removing the plugin's Archive action, check that a released version
+of Desktop can archive both local and remote sessions from the sidebar and
+the command palette. Archive a pinned session to check whether Desktop
+also removes the pin.
