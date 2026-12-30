@@ -120,43 +120,62 @@ function card(i18n, system, row, current, selected, width, onPress) {
 
 // Each branch carries its own vertical rail through the full height of its
 // descendants. Only the last sibling ends the rail at its title.
-function branches(rows, width, draw) {
-  const roots = []
-  const stack = []
-  let levels = 1
-  for (const row of rows) {
-    const branch = { row, children: [] }
-    const parent = stack[row.depth - 1]
-    if (parent) parent.children.push(branch)
-    else roots.push(branch)
-    stack.length = row.depth
-    stack.push(branch)
-    levels = Math.max(levels, row.depth)
-  }
+function branches({ tree, rows }, width, draw) {
+  if (!tree) return []
+  const levels = rows.reduce((max, row) => Math.max(max, row.depth), 1)
   const step = Math.max(2, Math.min(width < 340 ? 16 : 22, Math.floor(width / (4 * levels))))
   const arm = Math.floor(step / 2)
-  function branchNode(branch, last, depth) {
-    const children = [draw(branch.row, width - depth * step)]
-    branch.children.forEach((child, i) => {
-      children.push(branchNode(child, i === branch.children.length - 1, depth + 1))
+  function branchNode({ row, group }, last, parents) {
+    const path = [...parents, row.id]
+    const children = [draw(row, width - row.depth * step, path)]
+    group.forEach((child, i) => {
+      children.push(branchNode(child, i === group.length - 1, path))
     })
-    const body = ui.col({ w: "full", pl: depth ? step : 0, pt: depth ? 10 : 0 }, children)
-    if (!depth) return body
+    const body = ui.col({ w: "full", pl: row.depth ? step : 0, pt: row.depth ? 10 : 0 }, children)
+    if (!row.depth) return body
     const vertical = last ? { pin: { left: arm, top: 0 }, h: 31 } : { pin: { left: arm, top: 0, bottom: 0 } }
-    return ui.col({ w: "full", key: `branch-${branch.row.id}` }, [
+    return ui.col({ w: "full", key: `branch-${row.id}` }, [
       ui.box({ ...vertical, w: 1, fill: "border-base" }),
       ui.box({ pin: { left: arm, top: 30 }, w: step - arm, h: 1, fill: "border-base" }),
       body,
     ])
   }
-  return roots.map((root) => branchNode(root, true, 0))
+  return [branchNode(tree, true, [])]
 }
 
-function createPanel(ctx, family, transcript, open) {
+/** @param {WindowContext} ctx */
+function createPanel(ctx, family, transcript, activity, tab, open) {
   const servers = ctx.GetService("Servers")
+  const layout = ctx.GetService("Layout")
+  const app = ctx.GetService("App")
   const changed = ctx.CreateSignal()
   let selection = null
   let fraction = 0.5
+  let windowVisible = true
+  let panelState = "new"
+  let composer
+
+  function withdraw() {
+    composer?.Withdraw()
+    composer = undefined
+  }
+
+  // The mobile menu has no hide callback. The session composer renders when
+  // the conversation returns, so watch for it only during a mobile visit.
+  function watchComposer(id, server) {
+    if (composer) return
+    const slot = ctx.AddSlot({
+      id: "mobile-return", at: "composer.before",
+      render(_view, props) {
+        if (composer !== slot) return null
+        if (!layout.Narrow()) withdraw()
+        else if (!props.draft && props.sessionId === id &&
+            serverKey(props.server) === server && currentServer(id) === server) leave()
+        return null
+      },
+    })
+    composer = slot
+  }
 
   function clear() {
     if (!selection) return
@@ -165,44 +184,81 @@ function createPanel(ctx, family, transcript, open) {
     changed.Fire()
   }
 
+  function hide() {
+    withdraw()
+    if (panelState !== "visible") return
+    panelState = "hidden"
+    activity.hidePanel()
+    // Invalidate the retained panel even when there was no transcript.
+    if (selection) clear()
+    else changed.Fire()
+  }
+
+  function leave() {
+    hide()
+    panelState = "new"
+    if (activity.clearWatch() && windowVisible) family.resume()
+  }
+
+  function setWindowVisible(shown) {
+    windowVisible = shown
+    if (shown) family.resume()
+    else leave()
+    changed.Fire()
+  }
+
+  // App.Route and the composer use "sidecar"; plugin services use "local".
+  function serverKey(key) {
+    return key === "sidecar" ? "local" : key
+  }
+
+  function currentServer(id, route = app.Route()) {
+    if (!windowVisible || !id || route.kind !== "session" || route.sessionId !== id) return null
+    const server = servers.Current()
+    return server === serverKey(route.server) ? server : null
+  }
+
   function render(view, props) {
+    changed.Version()
     const id = props.sessionId
-    if (!id || props.active === false) return null
+    const server = currentServer(id)
+    const panelVisible = () => props.placement === "mobile" || layout.PanelState(tab, id) === "visible"
+    if (!server || props.active === false || !panelVisible()) {
+      hide()
+      return null
+    }
+    if (props.placement === "mobile" && layout.Narrow()) watchComposer(id, server)
+    else withdraw()
+    const canAct = () => panelState === "visible" && server === currentServer(id) && panelVisible()
     const i18n = ctx.GetService("I18n")
     const system = ctx.GetService("System")
-    const server = servers.Current() || "local"
     if (selection && (selection.server !== server || selection.route !== id)) clear()
-    changed.Version()
+    if (panelState === "hidden") family.resume()
+    panelState = "visible"
     const state = family.read(server, id, true)
     const worker = selection && state.rows.find((row) => row.id === selection.id)
     if (!worker && !state.loading && !state.error) clear()
     const pad = props.width < 320 ? 8 : props.width < 400 ? 12 : 16
-    const content = branches(state.rows, props.width - pad * 2, (row, width) => {
+    const content = branches(state, props.width - pad * 2, (row, width, path) => {
       const current = row.id === id
       const selected = !!worker && worker.id === row.id
       return card(i18n, system, row, current, selected, width, view.Handler(() => {
+        if (!canAct()) return
         if (current || (selection && selection.id === row.id)) return clear()
         if (selection) transcript.clear()
         selection = { server, route: id, id: row.id }
-        const path = []
-        for (const item of state.rows) {
-          path.length = item.depth
-          path.push(item.id)
-          if (item === row) break
-        }
         transcript.select(server, path)
         changed.Fire()
       }))
     })
     if (state.error) {
-      // A capped read can retain the retry flag from an earlier resource error.
-      const retryable = state.retryable && !state.error.startsWith("Large family:")
+      const { retryable } = state
       const notice = [ui.text(state.error, {
         role: "alert", color: retryable ? "status-danger-strong" : "text-base",
         size: 13, lineHeight: 20, wrap: true, minW: 0, shrink: true, maxW: Math.max(1, props.width - pad * 2),
       })]
       if (retryable) {
-        notice.push(ui.button({ text: "Retry", size: "small", onPress: view.Handler(() => family.retry()) }))
+        notice.push(ui.button({ text: "Retry", size: "small", onPress: view.Handler(() => { if (canAct()) family.retry() }) }))
       }
       content.unshift(ui.row(line, notice))
     } else if (!state.rows.length) {
@@ -230,10 +286,19 @@ function createPanel(ctx, family, transcript, open) {
   }
 
   function header(view, props) {
+    if (!windowVisible) changed.Version()
     const id = props.sessionId
     if (!id || props.active === false) return null
+    const server = currentServer(id)
+    if (!server) return null
+    // A tab switch need not render the old panel or call onClose. PanelState
+    // is reactive here; narrow drawers render independently of the side strip.
+    if (!layout.Narrow()) {
+      withdraw()
+      if (layout.PanelState(tab, id) !== "visible") hide()
+    }
     const i18n = ctx.GetService("I18n")
-    const state = family.read(servers.Current() || "local", id, false)
+    const state = family.read(server, id, false)
     const row = state.rows.find((item) => item.id === id)
     const running = state.rows.filter((item) => item.role !== "Main" && (item.running ?? (item.status === "running"))).length
     const context = contextUsage(i18n, row?.context)
@@ -244,8 +309,9 @@ function createPanel(ctx, family, transcript, open) {
       "Open Session info", `Model: ${model}`, `Context: ${context ? context.text : "—"}`,
       `Session cost: ${amount} (excludes workers)`, `${running} ${running === 1 ? "agent" : "agents"} running`,
       `Updated: ${time} (last activity, local time)`,
-    ].join("\n")
-    const action = { key: "session-info-header", label: "Open Session info", help, onPress: view.Handler(() => open(id)) }
+      state.error,
+    ].filter(Boolean).join("\n")
+    const action = { key: "session-info-header", label: "Open Session info", help, onPress: view.Handler(() => open(id, server)) }
     if (props.compact) return ui.iconButton({ ...action, icon: "info", size: "small" })
     return ui.row({
       ...action, role: "button", focusable: true, h: 24, maxW: 492, px: 8, gap: 8, align: "center",
@@ -260,7 +326,7 @@ function createPanel(ctx, family, transcript, open) {
     ])
   }
 
-  return { render, header, clear }
+  return { render, header, currentServer, hide, leave, setWindowVisible, get windowVisible() { return windowVisible } }
 }
 
 module.exports = { createPanel }

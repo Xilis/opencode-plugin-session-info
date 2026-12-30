@@ -34,18 +34,109 @@ function key(server, id) {
   return `${server}\0${id}`
 }
 
+/** @param {WindowContext} ctx */
 function createActivity(ctx) {
   const changed = ctx.CreateSignal()
   const clocks = new Map()
   const Server = ctx.GetService("Server")
-  // Desktop only lists the origin server for a remote plugin. Leave those
-  // subscriptions unqualified so the host binds them to that server.
-  const local = ctx.GetService("Servers").List().some((s) => s.key === "local" && s.isLocal)
+  const Sessions = ctx.GetService("Sessions")
+
+  // Family and clock events keep updating their data while a redraw is pending.
+  let dirty = false
+  function invalidate() {
+    if (dirty) return
+    dirty = true
+    changed.Fire()
+  }
+
+  function version() {
+    dirty = false
+    return changed.Version()
+  }
+
+  // Rune pins each OnEvent signal until disposal. Register each prefix once,
+  // on first demand. The default scope follows the active server (or remote origin).
+  const events = new Map()
+  let focus
+
+  function interested(event) {
+    if (!focus || event.serverId !== focus.server) return false
+    let id = event.data?.sessionID
+    if (!id) return false
+    if (focus.ids.has(id)) return true
+    if (event.type === "session.created") return focus.ids.has(event.data.parentID)
+    if (event.type !== "session.execution.started") return false
+
+    // An idle sibling can start while the root is already busy. Check only
+    // Desktop's session index; the next family read decides which IDs to keep.
+    const seen = new Set()
+    while (id && !seen.has(id)) {
+      seen.add(id)
+      id = Sessions.Get(id, focus.server)?.parentId
+      if (focus.ids.has(id)) return true
+    }
+    return false
+  }
+
+  function sync(name, entry) {
+    if (!focus || !entry.listeners.size) {
+      entry.connection?.Disconnect()
+      entry.connection = undefined
+    } else if (!entry.connection) {
+      entry.signal ??= Server.OnEvent(`session.${name}`)
+      entry.connection = entry.signal.Connect((event) => {
+        if (!interested(event)) return
+        for (const listener of entry.listeners) listener(event)
+      })
+    }
+  }
 
   function sessionEvent(name) {
-    const prefix = `session.${name}`
-    return local ? Server.OnEvent(prefix, { server: "*" }) : Server.OnEvent(prefix)
+    let entry = events.get(name)
+    if (!entry) {
+      entry = { listeners: new Set() }
+      events.set(name, entry)
+    }
+    return {
+      Connect(fn) {
+        entry.listeners.add(fn)
+        sync(name, entry)
+        return {
+          Disconnect() {
+            entry.listeners.delete(fn)
+            sync(name, entry)
+          },
+        }
+      },
+    }
   }
+
+  function watch(server, id, expanded) {
+    // A header redraw must not drop the workers of a visible panel.
+    if (!expanded && focus?.expanded && focus.server === server && focus.id === id) return
+    const start = !focus
+    focus = { server, id, expanded, ids: new Set([id]) }
+    if (start) for (const [name, entry] of events) sync(name, entry)
+  }
+
+  function include(id) {
+    if (id) focus?.ids.add(id)
+  }
+
+  function hidePanel() {
+    if (!focus?.expanded) return
+    focus.expanded = false
+    focus.ids.clear()
+    focus.ids.add(focus.id)
+  }
+
+  function clearWatch() {
+    if (!focus) return false
+    focus = undefined
+    for (const [name, entry] of events) sync(name, entry)
+    return true
+  }
+  ctx.Disposing?.Connect(clearWatch)
 
   function time(server, info) {
     const raw = info?.time
@@ -71,7 +162,7 @@ function createActivity(ctx) {
     // must still publish the last coalesced update.
     if (streaming && Math.floor(value / 1000) === Math.floor(clock.notified / 1000)) return
     clock.notified = value
-    changed.Fire()
+    invalidate()
   }
 
   function observe(server, id, epochMs) {
@@ -93,7 +184,7 @@ function createActivity(ctx) {
         clock.discarded = clock.latest
         clock.latest = -1
         clock.notified = -1
-        changed.Fire()
+        invalidate()
         return
       }
       case "session.execution.interrupted":
@@ -131,7 +222,10 @@ function createActivity(ctx) {
     sessionEvent(name).Connect(onEvent)
   }
 
-  return { sessionEvent, time, observe, messageTime, version: () => changed.Version() }
+  return {
+    watch, include, hidePanel, clearWatch, watching: () => !!focus,
+    sessionEvent, time, observe, messageTime, invalidate, version,
+  }
 }
 
 module.exports = { createActivity }

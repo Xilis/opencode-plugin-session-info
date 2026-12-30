@@ -9,15 +9,15 @@ function createChoices(ctx) {
   const dialog = ctx.GetService("Dialog")
   const editor = ctx.CreateEditor("")
   const changed = ctx.CreateSignal()
-  const chosen = ctx.CreateSignal()
   let page
   let sequence = 0
 
   function finish(value, dismissed = false) {
     if (!page) return
+    const { resolve } = page
     page = undefined
-    if (!dismissed) dialog.Close()
-    chosen.Fire(value)
+    if (!dismissed && dialog.IsOpen(id)) dialog.Close()
+    resolve(value)
   }
 
   function filter(text) {
@@ -107,24 +107,26 @@ function createChoices(ctx) {
     onDismiss: () => finish(null, true),
   })
 
-  return async function choose(spec) {
+  async function choose(spec) {
     const split = spec.options.findIndex((item) => item.group !== "Session navigation")
     const actions = spec.options.slice(0, split)
     const items = spec.options.slice(split)
     const group = items[0].group || "Servers"
-    if (!actions.length && items.length <= 3) return dialog.SelectAsync(spec)
     editor.SetText("")
     const action = actions.findIndex((item) => item.value === spec.value)
     const initial = action >= 0 ? -action - 1 : Math.max(0, items.findIndex((item) => item.value === spec.value))
-    page = { spec, actions, items, group, initial }
-    filter("")
-    dialog.Open(id)
-    editor.Focus()
-    const choice = await chosen.Wait()
+    const choice = await new Promise(resolve => {
+      page = { spec, actions, items, group, initial, resolve }
+      filter("")
+      dialog.Open(id)
+      editor.Focus()
+    })
     // Let the host commit Close before the picker checks for competing dialogs.
     await task.wait()
     return choice
   }
+
+  return { choose, cancel: () => finish(null) }
 }
 
 module.exports = { createChoices }

@@ -1,7 +1,8 @@
 # Session info for OpenCode Desktop
 
-Check token usage, context space, and cost in the session header. Open the
-side panel to follow workers without leaving the main conversation.
+The active session's header shows token usage, context space, and cost
+even when the side panel is closed. Open the panel to follow workers
+without leaving the main conversation.
 
 ## Install
 
@@ -26,9 +27,13 @@ Click the header metrics or run `/session-info` to open the panel.
 Select a worker to read its conversation. Choose **Open session** to switch
 to that worker, or **Close** to return to the tree.
 
+If you return to the panel and see only the tree, select the worker
+again to resume the preview.
+
 Choose **Projects and worktrees** in the sidebar or command palette to
-find a session by project and directory. Type to filter the list and press
-**Enter** to open a session.
+find a session by project and directory. The dialog shows progress as
+it loads available sessions. Choose **Cancel** to stop loading.
+Type to filter the list and press **Enter** to open a session.
 
 Right-click a session in the sidebar and choose **Archive**. To archive the
 open session, choose **Archive session** in the command palette. Archiving

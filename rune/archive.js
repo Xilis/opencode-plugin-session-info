@@ -1,3 +1,5 @@
+const { connection } = require("./servers")
+
 /** @param {WindowContext} ctx */
 function registerArchive(ctx) {
   const sessions = ctx.GetService("Sessions")
@@ -15,18 +17,29 @@ function registerArchive(ctx) {
     toast.Error(failed, status ? `The server returned HTTP ${status}.` : unavailable)
   }
 
+  let disposed = false
+  ctx.Disposing.Connect(() => { disposed = true })
+
+  function writable(key) {
+    if (!server.CanWrite()) {
+      toast.Error(failed, "This window is read-only.")
+      return
+    }
+    const target = connection(servers, key)
+    if (!target) toast.Error(failed, unavailable)
+    else if (target.checking) toast.Error(failed, "Checking the server connection. Try again shortly.")
+    else return target
+  }
+
   /**
    * @param {string | undefined} id
    * @param {string | null | undefined} key
    */
   async function archive(id, key) {
+    if (disposed) return
     if (!id || !key) return toast.Error(failed, unknown)
-    if (!server.CanWrite()) return toast.Error(failed, "This window is read-only.")
-
-    const ready = servers.List().some((item) => item.key === key && item.state === "ready")
-    if (!ready || !servers.Endpoint(key) || servers.Health(key)?.healthy === false) {
-      return toast.Error(failed, unavailable)
-    }
+    const target = writable(key)
+    if (!target) return
 
     try {
       const path = `/api/session/${server.EncodeUri(id)}`
@@ -37,14 +50,21 @@ function registerArchive(ctx) {
       } else {
         // Home can show project sessions outside Desktop's recent-session index.
         const found = await server.RequestAsync("GET", path, null, options)
+        if (disposed) return
         if (!found.ok) return requestFailed(found.status)
         if (found.json?.data?.id !== id) return toast.Error(failed, unknown)
+        // The same server key can point at a different endpoint after a reconnect.
+        const current = writable(key)
+        if (!current) return
+        if (current.url !== target.url) return toast.Error(failed, unavailable)
       }
 
       const result = await server.RequestAsync("PATCH", path, { archived: true }, options)
+      if (disposed) return
       if (!result.ok) return requestFailed(result.status)
       toast.Success("Session archived")
     } catch {
+      if (disposed) return
       toast.Error(failed, "Check the server connection and the plugin's write permission.")
     }
   }

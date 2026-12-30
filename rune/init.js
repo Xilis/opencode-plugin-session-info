@@ -16,16 +16,21 @@ const setting = {
 }
 
 module.exports = plugin.defineWindow((ctx) => {
+  const app = ctx.GetService("App")
   const sessions = ctx.GetService("Sessions")
   const layout = ctx.GetService("Layout")
   const prefs = ctx.GetService("Store").Value("prefs", { autoOpen: false })
   const activity = createActivity(ctx)
   const family = createFamily(ctx, activity)
   const transcript = createTranscript(ctx, activity)
-  const panel = createPanel(ctx, family, transcript, show)
+  const panel = createPanel(ctx, family, transcript, activity, tab, show)
 
-  function show(sessionId) {
-    if (!sessionId) return
+  let visit = ""
+  let handled = false
+
+  function show(sessionId, owner) {
+    const server = panel.currentServer(sessionId)
+    if (!server || (owner && owner !== server)) return
     layout.OpenPanel(tab, { sessionId, mode: layout.Narrow() ? "open" : "select" })
   }
 
@@ -38,7 +43,10 @@ module.exports = plugin.defineWindow((ctx) => {
     pane: "side",
     mobile: { kind: "menu", title, icon: "info", order: 100 },
     render: panel.render,
-    onClose: () => panel.clear(),
+    onClose(props) {
+      if (panel.currentServer(props?.sessionId)) handled = true
+      panel.hide()
+    },
   })
   ctx.AddSlot({ id: "metrics", at: "session.header", render: panel.header })
   ctx.AddCommand({
@@ -80,17 +88,24 @@ module.exports = plugin.defineWindow((ctx) => {
   registerNavigation(ctx, activity)
   registerArchive(ctx)
 
-  // RoutedChanged can also report metadata loading or a move. A manual close
-  // lasts for the rest of the visit, including a change to the preference.
-  let visit = ""
   function enter() {
-    // The change payload omits serverId in 2.6.1. Read the full route instead.
+    if (!panel.windowVisible) return
+    const route = app.Route()
+    // Settings covers the session without ending the visit.
+    if (route.kind === "settings") return panel.leave()
+
+    // A restored panel can already be watching a route before Sessions.Routed
+    // has metadata. Only changing the route ends that visit.
+    const next = route.kind === "session" ? `${route.server}\n${route.sessionId}` : ""
+    if (visit !== next) {
+      panel.leave()
+      visit = next
+      handled = false
+    }
+    if (!visit || handled) return
     const session = sessions.Routed()
-    const next = session?.id ? `${session.serverId}\n${session.id}` : ""
-    if (visit === next) return
-    if (visit) panel.clear()
-    visit = next
-    if (!next) return
+    if (!session?.serverId || session.serverId !== panel.currentServer(session.id, route)) return
+    handled = true
     if (prefs.Get().autoOpen === true && !layout.Narrow()) {
       show(session.id)
     } else if (layout.PanelState(tab, session.id) === "closed") {
@@ -98,6 +113,11 @@ module.exports = plugin.defineWindow((ctx) => {
       layout.OpenPanel(tab, { sessionId: session.id, mode: "append", background: true })
     }
   }
+  app.VisibilityChanged.Connect((shown) => {
+    panel.setWindowVisible(shown)
+    if (shown) enter()
+  })
+  app.RouteChanged.Connect(enter)
   sessions.RoutedChanged.Connect(enter)
   enter()
 })

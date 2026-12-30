@@ -1,3 +1,4 @@
+const { readiness, connection } = require("./servers")
 const { timestamp } = require("./time")
 
 const navigation = "Session navigation"
@@ -22,7 +23,7 @@ function serverOptions(sources) {
     return {
       value: `server:${i}`,
       label: duplicate ? `${name} (${i + 1})` : name,
-      description: [safe(source.label), source.current && "Current"].filter(Boolean).join(" · "),
+      description: [safe(source.label), source.current && "Current", source.checking && "Checking"].filter(Boolean).join(" · "),
     }
   })
 }
@@ -60,26 +61,25 @@ function folders(entries, projects) {
 }
 
 /** @param {WindowContext} ctx */
-function createPicker(ctx, activity, active, choose) {
+function createPicker(ctx, activity, active, choose, load) {
   const servers = ctx.GetService("Servers")
   const server = ctx.GetService("Server")
   const toast = ctx.GetService("Toast")
   const tabs = ctx.GetService("Tabs")
 
   function ready() {
-    return servers.List().filter((item) => {
-      if (item.state !== "ready" || !item.key) return false
-      // The built-in entry stays "ready" even when its local server is disabled.
-      if (item.key === "local" && !servers.Endpoint("local")) return false
-      // Address-based servers report "ready" even when their last probe failed.
-      const health = servers.Health(item.key)
-      return !health || health.healthy || health.checking
-    })
+    const sources = []
+    for (const item of servers.List()) {
+      const status = readiness(servers, item)
+      if (status) sources.push({ ...item, ...status })
+    }
+    return sources
   }
 
-  function connected(key) {
+  function connected(source) {
     if (!active()) return false
-    if (ready().some((item) => item.key === key)) return true
+    const status = connection(servers, source.key)
+    if (status && status.url === source.url) return true
     toast.Info("Server disconnected")
     return false
   }
@@ -90,13 +90,15 @@ function createPicker(ctx, activity, active, choose) {
     return result.json
   }
 
-  async function sessions(key) {
+  async function sessions(source, progress) {
+    const key = source.key
+    let pages = 0
     const entries = new Map()
     const seen = new Set()
     let path = "/api/session?parentID=null&archived=false&order=desc&limit=100"
     while (active()) {
       const page = await get(key, path)
-      if (!active()) return []
+      if (!active()) return
       if (!Array.isArray(page?.data)) throw new Error("Invalid session list")
       for (const info of page.data) {
         if (typeof info?.id !== "string" || !info.id.trim() || info.parentID != null || info.time?.archived != null) continue
@@ -109,17 +111,20 @@ function createPicker(ctx, activity, active, choose) {
           time: activity.time(key, info),
         })
       }
+      progress(++pages, entries.size)
       // The opaque cursor carries the filters and order, even after a short page.
       const next = page.cursor?.next
-      if (!next) break
-      if (typeof next !== "string" || seen.has(next)) throw new Error("Invalid session cursor")
+      if (next == null) break
+      if (typeof next !== "string" || !next || seen.has(next)) throw new Error("Invalid session cursor")
+      if (!connected(source)) return
       seen.add(next)
       path = `/api/session?cursor=${server.EncodeUri(next)}&limit=100`
     }
     return Array.from(entries.values())
   }
 
-  async function chooseSession(key, title, entries, previous) {
+  async function chooseSession(source, title, entries, previous) {
+    const key = source.key
     const i18n = ctx.GetService("I18n")
     const system = ctx.GetService("System")
     const matches = new Map()
@@ -148,7 +153,7 @@ function createPicker(ctx, activity, active, choose) {
     if (!value || !active()) return
     if (value === back) return back
     const selected = entries.find((entry) => `session:${entry.id}` === value)
-    if (!selected || !connected(key)) return
+    if (!selected || !connected(source)) return
     if (!tabs.Open({ server: key, sessionId: selected.id, focus: true })) {
       toast.Error("Could not open session")
     }
@@ -183,12 +188,16 @@ function createPicker(ctx, activity, active, choose) {
       })
       const index = options.findIndex((option) => option.value === value)
       if (index < 0) return
-      const key = sources[index].key
+      const source = sources[index]
+      const key = source.key
       const name = options[index].label
-      if (!connected(key)) return
+      if (!connected(source)) return
       // An unarchived session can still belong to an archived project.
-      const [entries, metadata] = await Promise.all([sessions(key), get(key, "/api/project?archived=true").catch(() => [])])
-      if (!connected(key)) return
+      const [entries, metadata] = await load(() => connected(source), progress => Promise.all([
+        sessions(source, progress),
+        get(key, "/api/project?archived=true").catch(() => []),
+      ])) ?? []
+      if (!entries || !connected(source)) return
       if (!entries.length) {
         toast.Info(`No unarchived sessions on ${name}`)
         if (sources.length === 1) return
@@ -203,7 +212,7 @@ function createPicker(ctx, activity, active, choose) {
           const choice = parent
             ? await chooseFolder(parent.label, Array.from(parent.directories.values()), parent.entries, true)
             : await chooseFolder(name, items, entries, false)
-          if (!choice || !connected(key)) return
+          if (!choice || !connected(source)) return
           if (choice !== back) {
             path.push(choice)
             continue
@@ -212,8 +221,8 @@ function createPicker(ctx, activity, active, choose) {
         } else {
           const label = path.map((folder) => folder.label).join(" / ")
           const previous = path.length > 1 ? "worktrees" : "projects"
-          if (await chooseSession(key, label, parent.entries, previous) !== back) return
-          if (!connected(key)) return
+          if (await chooseSession(source, label, parent.entries, previous) !== back) return
+          if (!connected(source)) return
         }
         path.pop()
       }

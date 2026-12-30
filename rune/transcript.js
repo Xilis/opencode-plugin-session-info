@@ -5,16 +5,21 @@ const { pageSize, maxRows, mergePage, update } = require("./transcript-model")
 function createTranscript(ctx, activity) {
   const Server = ctx.GetService("Server")
   const changed = ctx.CreateSignal()
+  let disposed = false
   let selected
-  let events
   let scrollKey = 0
   let pendingOpen
 
   function cancelOpen() {
-    if (pendingOpen) task.cancel(pendingOpen)
+    if (pendingOpen) task.cancel(pendingOpen.handle)
     pendingOpen = undefined
   }
-  ctx.Disposing.Connect(cancelOpen)
+
+  // Sessions.Routed() is null until Desktop indexes the route. Servers.Current
+  // gives the plugin key ("local" for the route's "sidecar").
+  function routed(server) {
+    if (ctx.GetService("Servers").Current() === server) return ctx.GetService("App").Route().sessionId
+  }
 
   // Desktop needs the parent links to reuse the main tab. Each native visit
   // loads the next level. Sessions.Changed skips newly discovered sessions.
@@ -22,46 +27,91 @@ function createTranscript(ctx, activity) {
     cancelOpen()
     const sessions = ctx.GetService("Sessions")
     const tabs = ctx.GetService("Tabs")
+    const open = (sessionId) => tabs.Open({ server, sessionId, focus: true })
     const failed = () => ctx.GetService("Toast").Error("Could not open session")
-    let current = sessions.Routed()?.id
+    let current
     let waiting
     let remaining = 80
-    let index = 0
+    // A family read can know more than the Desktop index. Start with the
+    // first available ancestor, or let Desktop look up a fully cold target.
+    const start = path.findIndex((id) => sessions.Get(id, server))
+    let index = start < 0 ? path.length : start + 1
+
+    // Visiting an intermediate parent clears the panel too. Record arrival
+    // immediately so going back before the next timer abandons the visit.
+    function onClear() {
+      if (current === waiting || routed(server) !== waiting) return cancelOpen()
+      current = waiting
+    }
 
     function advance() {
       pendingOpen = undefined
-      const route = sessions.Routed()
-      if (!route || route.serverId !== server || (route.id !== current && route.id !== waiting)) return
-      current = route.id
+      const id = routed(server)
+      if (!id || (current && id !== current && id !== waiting)) return
+      current = id
       if (!waiting || current === waiting) {
         while (index < path.length && sessions.Get(path[index], server)) index++
-        if (!index) return failed()
         waiting = path[index - 1]
-        if (current !== waiting && !tabs.Open({ server, sessionId: waiting, focus: true })) return failed()
+        if (current !== waiting && !open(waiting)) return failed()
         if (index === path.length) return
       }
-      if (remaining-- <= 0) return failed()
-      pendingOpen = task.delay(0.1, advance)
+      if (remaining-- <= 0) {
+        // Desktop can index a worker without ever discovering its parent.
+        const target = path.at(-1)
+        if (current !== waiting || !sessions.Get(target, server) || !open(target)) return failed()
+        return
+      }
+      const handle = task.delay(0.1, () => {
+        if (pendingOpen?.handle === handle) advance()
+      })
+      pendingOpen = { handle, onClear }
     }
     advance()
+  }
+
+  function stop(state) {
+    state.generation++
+    state.pendingSince = undefined
+    for (const key of ["request", "redraw", "sync"]) {
+      if (state[key]) task.cancel(state[key])
+      state[key] = undefined
+    }
   }
 
   function clear() {
     const state = selected
     if (!state) return
+    pendingOpen?.onClear()
     selected = undefined
-    for (const connection of state.events || []) connection.Disconnect()
-    state.connection?.Disconnect()
-    for (const handle of [state.request, state.redraw, state.sync]) {
-      if (handle) task.cancel(handle)
-    }
+    for (const connection of state.events) connection.Disconnect()
+    stop(state)
   }
-  ctx.Disposing.Connect(clear)
+  ctx.Disposing.Connect(() => {
+    disposed = true
+    cancelOpen()
+    clear()
+  })
+
+  // A reconnect may have missed a revert. Neither the old cursor nor a
+  // response in flight can vouch for the current history.
+  function resync(state) {
+    stop(state)
+    state.rows = []
+    state.cursor = undefined
+    state.limited = false
+    state.follow = true
+    state.scroll = ++scrollKey
+    state.error = undefined
+    state.pendingSince = state.rev
+    changed.Fire()
+  }
 
   function load(state, earlier) {
-    if (selected !== state || state.request || state.deleted) return
+    if (selected !== state || state.request) return
     if (earlier && !state.cursor) return
-    const since = state.rev
+    // Keep deltas received between invalidation and the next visible preview.
+    const since = state.pendingSince ?? state.rev
+    if (!earlier) state.pendingSince = undefined
     const generation = state.generation
     const query = earlier ? `cursor=${Server.EncodeUri(state.cursor)}` : "order=desc"
     const path = `/api/session/${Server.EncodeUri(state.id)}/message?limit=${pageSize}&${query}`
@@ -86,51 +136,33 @@ function createTranscript(ctx, activity) {
         state.error = earlier ? "earlier" : "latest"
       }
       state.request = undefined
-      if (state.pending) {
-        state.pending = false
-        refresh(state)
-      }
       changed.Fire()
     })
     changed.Fire()
   }
 
-  // Coalesce adjacent delivery/settlement events and serialize reads. Deltas
-  // themselves never fetch a page, even when the first request is still in flight.
+  // Coalesce adjacent delivery/settlement events. Completing an in-flight
+  // request also invalidates the view, so a pending refresh can wait for it.
   function refresh(state) {
-    if (state.sync || state.deleted) return
-    if (state.request) {
-      state.pending = true
-      return
-    }
+    if (state.sync || state.pendingSince !== undefined) return
+    const since = state.rev
+    const generation = state.generation
     state.sync = task.delay(0.15, () => {
-      if (state !== selected) return
+      if (state !== selected || state.generation !== generation) return
       state.sync = undefined
-      if (state.request) state.pending = true
-      else load(state, false)
+      state.pendingSince = since
+      changed.Fire()
     })
   }
 
   function receive(state, event) {
-    if (selected !== state || state.deleted || event.serverId !== state.server || event.data?.sessionID !== state.id) return
+    if (selected !== state || event.serverId !== state.server || event.data?.sessionID !== state.id) return
     switch (event.type) {
       case "session.revert.committed":
-        // A request sent before the cut can still return the discarded rows.
-        if (state.request) task.cancel(state.request)
-        state.request = undefined
-        state.rows = []
-        state.cursor = undefined
-        state.limited = false
-        state.error = undefined
-        state.generation++
-        state.pending = false
-        refresh(state)
-        changed.Fire()
-        return
+        return resync(state)
       case "session.deleted":
         cancelOpen()
         clear()
-        selected = { server: state.server, id: state.id, deleted: true, rows: [], follow: true }
         changed.Fire()
         return
       case "session.inbox.delivered":
@@ -142,15 +174,19 @@ function createTranscript(ctx, activity) {
         break
     }
     if (!update(state, event.type, event.data)) return
-    if (state.redraw) return
+    // Keep receiving deltas, but request only one redraw until the preview renders.
+    if (state.redraw || state.awaitingRender) return
+    const generation = state.generation
     state.redraw = task.delay(0.08, () => {
-      if (selected !== state) return
+      if (selected !== state || state.generation !== generation) return
       state.redraw = undefined
+      state.awaitingRender = true
       changed.Fire()
     })
   }
 
   function select(server, path) {
+    if (disposed) return
     const id = path.at(-1)
     if (selected && selected.server === server && selected.id === id) return
     cancelOpen()
@@ -158,28 +194,38 @@ function createTranscript(ctx, activity) {
     if (!server || !id) return
     const state = { server, id, path, activity, rows: [], rev: 0, generation: 0, scroll: ++scrollKey, follow: true }
     selected = state
-    // Rune pins OnEvent signals until disposal. Reuse them across selections,
-    // and avoid asking the host to materialize reasoning and usage events.
-    if (!events) events = [
+    // Activity shares each prefix. Listen only for the selected preview.
+    state.events = [
       "text.", "tool.", "step.started", "step.failed", "shell.",
       "execution.", "inbox.delivered", "revert.committed", "deleted",
-    ].map(activity.sessionEvent)
-    state.events = events.map((signal) => signal.Connect((event) => receive(state, event)))
-    state.connection = Server.Connected.Connect((up) => {
-      if (selected === state && up) refresh(state)
-    })
+    ].map((name) => activity.sessionEvent(name).Connect((event) => receive(state, event)))
+    state.events.push(Server.Connected.Connect((up) => {
+      if (selected === state && up) resync(state)
+    }))
     load(state, false)
   }
 
   function render(view, props) {
     const state = selected
     if (!state || props.server !== state.server || props.id !== state.id) return null
+    state.awaitingRender = false
+    // The narrow menu can disappear without a hide signal. Only a render
+    // after invalidation authorizes an automatic read, outside the render.
+    if (state.pendingSince !== undefined && !state.request) {
+      const generation = state.generation
+      state.request = task.defer(() => {
+        if (selected !== state || state.generation !== generation) return
+        state.request = undefined
+        load(state, false)
+      })
+    }
     const version = `${changed.Version()}:${props.width}:${props.height}:${props.title}:${view.dark}`
     return view.Memo("worker-transcript", version, () => {
       const I18n = ctx.GetService("I18n")
       const system = ctx.GetService("System")
+      const generation = state.generation
       const handle = (action) => view.Handler((event) => {
-        if (selected === state) action(event)
+        if (selected === state && state.generation === generation) action(event)
       })
       const padding = 10
       const contentWidth = Math.max(1, props.width - 2 * padding)
@@ -265,15 +311,14 @@ function createTranscript(ctx, activity) {
         noWrap: true, truncate: true, help: props.title,
       })]
       if (!state.follow) header.push(button("Latest ↓", latest, "chevron-down"))
-      if (!state.deleted) header.push(button("Open session", () => openSession(state), "arrow-up-right"))
+      header.push(button("Open session", () => openSession(state), "arrow-up-right"))
       header.push(button("Close", () => {
         cancelOpen()
         props.close()
       }, "close"))
 
       const controls = []
-      if (state.deleted) controls.push(note("Session deleted."))
-      else if (state.error) {
+      if (state.error) {
         const earlier = state.error === "earlier"
         controls.push(note("Could not load messages."), button("Retry", () => load(state, earlier)))
       } else if (state.request) controls.push(note("Loading messages…"))

@@ -110,7 +110,9 @@ function mergePage(state, page, earlier, since) {
     state.cursor = cursor
   } else {
     const ids = new Set(incoming.map((row) => row.id))
-    const overlap = state.rows.findIndex((row) => ids.has(row.id))
+    // Only a previously paged boundary proves the older rows are contiguous.
+    // Live events can skip messages, and a short page reaches the beginning.
+    const overlap = cursor ? state.rows.findIndex((row) => row.paged && row.id === incoming[0]?.id) : -1
     const prefix = overlap > 0 ? state.rows.slice(0, overlap) : []
     const tail = state.rows.slice(prefix.length).filter((row) => !ids.has(row.id) && row.rev > since)
     state.rows = prefix.concat(incoming, tail)
@@ -119,6 +121,7 @@ function mergePage(state, page, earlier, since) {
       state.limited = false
     }
   }
+  for (const row of incoming) row.paged = true
   trim(state)
   if (latest !== undefined) state.activity.observe(state.server, state.id, latest)
 }
