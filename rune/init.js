@@ -1,6 +1,5 @@
 const plugin = require("@opencode/plugin")
 const ui = require("@opencode/ui")
-const { createActivity } = require("./activity")
 const { createFamily } = require("./family")
 const { createPanel } = require("./panel")
 const { createTranscript } = require("./transcript")
@@ -16,12 +15,14 @@ const setting = {
 }
 
 module.exports = plugin.defineWindow((ctx) => {
+  // Earlier hosts can archive a session with the same ID on the wrong server.
+  if (Number(ctx.contract.split(".")[1]) < 23) throw new Error("Session info requires Desktop contract 1.23 or later")
+
   const sessions = ctx.GetService("Sessions")
   const layout = ctx.GetService("Layout")
   const prefs = ctx.GetService("Store").Value("prefs", { autoOpen: false })
-  const activity = createActivity(ctx)
-  const family = createFamily(ctx, activity)
-  const transcript = createTranscript(ctx, activity)
+  const family = createFamily(ctx)
+  const transcript = createTranscript(ctx, family)
   const panel = createPanel(ctx, family, transcript, show)
 
   function show(sessionId) {
@@ -38,9 +39,24 @@ module.exports = plugin.defineWindow((ctx) => {
     pane: "side",
     mobile: { kind: "menu", title, icon: "info", order: 100 },
     render: panel.render,
-    onClose: () => panel.clear(),
+    onClose() {
+      family.close()
+      panel.clear()
+    },
   })
-  ctx.AddSlot({ id: "metrics", at: "session.header", render: panel.header })
+  ctx.AddSlot({
+    id: "metrics",
+    at: "session.header",
+    render(view, props) {
+      // Hiding the side pane or selecting another tab doesn't fire onClose.
+      // PanelState is reactive here; narrow windows use a separate drawer.
+      if (props.active && !layout.Narrow() && layout.PanelState(tab, props.sessionId) !== "visible") {
+        family.close()
+        transcript.clear()
+      }
+      return panel.header(view, props)
+    },
+  })
   ctx.AddCommand({
     id: "open",
     title,
@@ -77,18 +93,21 @@ module.exports = plugin.defineWindow((ctx) => {
     },
   })
 
-  registerNavigation(ctx, activity)
+  registerNavigation(ctx)
   registerArchive(ctx)
 
   // RoutedChanged can also report metadata loading or a move. A manual close
   // lasts for the rest of the visit, including a change to the preference.
   let visit = ""
   function enter() {
-    // The change payload omits serverId in 2.6.1. Read the full route instead.
+    // RoutedChanged omits the server ID. Read the full route.
     const session = sessions.Routed()
     const next = session?.id ? `${session.serverId}\n${session.id}` : ""
     if (visit === next) return
-    if (visit) panel.clear()
+    if (visit) {
+      family.reset()
+      panel.clear()
+    }
     visit = next
     if (!next) return
     if (prefs.Get().autoOpen === true && !layout.Narrow()) {
@@ -99,5 +118,7 @@ module.exports = plugin.defineWindow((ctx) => {
     }
   }
   sessions.RoutedChanged.Connect(enter)
+  // RoutedChanged can miss a server switch with the same ID and directory.
+  ctx.GetService("Tabs").Changed.Connect(enter)
   enter()
 })

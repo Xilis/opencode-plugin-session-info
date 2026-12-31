@@ -1,3 +1,4 @@
+const { time } = require("./activity")
 const { timestamp } = require("./time")
 
 const navigation = "Session navigation"
@@ -60,7 +61,7 @@ function folders(entries, projects) {
 }
 
 /** @param {WindowContext} ctx */
-function createPicker(ctx, activity, active, choose) {
+function createPicker(ctx, active, choose) {
   const servers = ctx.GetService("Servers")
   const server = ctx.GetService("Server")
   const toast = ctx.GetService("Toast")
@@ -106,7 +107,7 @@ function createPicker(ctx, activity, active, choose) {
           project: info.projectID,
           directory: info.location.directory,
           title: info.title?.trim() || `Untitled session (${info.id})`,
-          time: activity.time(key, info),
+          time: time(info),
         })
       }
       // The opaque cursor carries the filters and order, even after a short page.

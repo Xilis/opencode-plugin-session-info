@@ -2,11 +2,10 @@ const ui = require("@opencode/ui")
 const { timestamp } = require("./time")
 const { pageSize, maxRows, mergePage, update } = require("./transcript-model")
 
-function createTranscript(ctx, activity) {
+function createTranscript(ctx, family) {
   const Server = ctx.GetService("Server")
   const changed = ctx.CreateSignal()
   let selected
-  let events
   let scrollKey = 0
   let pendingOpen
 
@@ -156,15 +155,13 @@ function createTranscript(ctx, activity) {
     cancelOpen()
     clear()
     if (!server || !id) return
-    const state = { server, id, path, activity, rows: [], rev: 0, generation: 0, scroll: ++scrollKey, follow: true }
+    const state = { server, id, path, family, rows: [], rev: 0, generation: 0, scroll: ++scrollKey, follow: true }
     selected = state
-    // Rune pins OnEvent signals until disposal. Reuse them across selections,
-    // and avoid asking the host to materialize reasoning and usage events.
-    if (!events) events = [
+    const onEvent = (event) => receive(state, event)
+    state.events = [
       "text.", "tool.", "step.started", "step.failed", "shell.",
       "execution.", "inbox.delivered", "revert.committed", "deleted",
-    ].map(activity.sessionEvent)
-    state.events = events.map((signal) => signal.Connect((event) => receive(state, event)))
+    ].map((name) => family.sessionEvent(name).Connect(onEvent))
     state.connection = Server.Connected.Connect((up) => {
       if (selected === state && up) refresh(state)
     })
@@ -174,7 +171,7 @@ function createTranscript(ctx, activity) {
   function render(view, props) {
     const state = selected
     if (!state || props.server !== state.server || props.id !== state.id) return null
-    const version = `${changed.Version()}:${props.width}:${props.height}:${props.title}:${view.dark}`
+    const version = `${state.scroll}:${changed.Version()}:${props.width}:${props.height}:${props.title}:${view.dark}`
     return view.Memo("worker-transcript", version, () => {
       const I18n = ctx.GetService("I18n")
       const system = ctx.GetService("System")

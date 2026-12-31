@@ -3,7 +3,7 @@ const { createPicker } = require("./picker")
 const { createChoices } = require("./choices")
 
 /** @param {WindowContext} ctx */
-function registerNavigation(ctx, activity) {
+function registerNavigation(ctx) {
   const changed = ctx.CreateSignal()
   const dialog = ctx.GetService("Dialog")
   const toast = ctx.GetService("Toast")
@@ -11,9 +11,9 @@ function registerNavigation(ctx, activity) {
   const id = "projects-and-worktrees"
   let state = "idle"
 
-  ctx.Disposing?.Connect(() => { state = "disposed" })
+  ctx.Disposing.Connect(() => { state = "disposed" })
   const active = () => state !== "disposed" && !dialog.AnyOpen()
-  const picker = createPicker(ctx, activity, active, createChoices(ctx))
+  const picker = createPicker(ctx, active, createChoices(ctx))
 
   // The command and footer share one invocation, including pending server reads.
   async function run() {

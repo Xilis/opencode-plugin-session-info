@@ -1,3 +1,4 @@
+const activity = require("./activity")
 const pageSize = 100
 // Leave space in Rune's 64-entry cache for other surfaces and route changes.
 const readLimit = 48
@@ -42,75 +43,121 @@ function tokens(usage) {
 }
 
 /** @param {WindowContext} ctx */
-function createFamily(ctx, activity) {
+function createFamily(ctx) {
   const Sessions = ctx.GetService("Sessions")
   const Server = ctx.GetService("Server")
   const Models = ctx.GetService("Models")
-  const changed = ctx.CreateSignal()
+  const header = ctx.CreateSignal()
+  const panel = ctx.CreateSignal()
+  const signals = new Map()
   const revisions = new Map()
-  const summaries = new Map()
+  let view
   let epoch = 0
   let sequence = 0
 
-  function edit(server, id) {
-    const key = `${server}\n${id}`
-    const entry = revisions.get(key) || {}
-    revisions.delete(key)
-    revisions.set(key, entry)
-    if (revisions.size > 1024) revisions.delete(revisions.keys().next().value)
-    return entry
+  // Desktop retains signals for the window. Its default scope follows the
+  // active server locally and stays on the originating server for remote copies.
+  function sessionEvent(name) {
+    if (!signals.has(name)) signals.set(name, Server.OnEvent(`session.${name}`))
+    return signals.get(name)
+  }
+
+  function edit(id) {
+    if (!revisions.has(id)) revisions.set(id, {})
+    return revisions.get(id)
+  }
+
+  function observe(server, id, value) {
+    if (server === view?.server && view.panel?.has(id) && activity.observe(edit(id), value)) panel.Fire()
   }
 
   function update({ type, serverId, data }) {
-    if (!data?.sessionID) return
-    const entry = edit(serverId, data.sessionID)
-    if (type === "session.created") {
+    const id = data?.sessionID
+    if (!id || !view || serverId !== view.server) return
+    const created = type === "session.created"
+    const target = created && data.parentID ? data.parentID : id
+    const execution = type.startsWith("session.execution.")
+    const lifecycle = created || execution || type === "session.deleted"
+    // The header shows the current session's metrics and a running worker count.
+    const inHeader = id === view.id || (lifecycle && (target === view.id || view.header?.has(target)))
+    const inPanel = view.panel?.has(target)
+    if (!inHeader && !inPanel) return
+
+    const entry = edit(id)
+    const advanced = activity.record(entry, type, data)
+    if (created) {
       entry.deleted = false
-      if (data.parentID) edit(serverId, data.parentID).children = ++sequence
+      if (inHeader) view.header?.add(id)
+      if (inPanel && data.parentID) {
+        edit(data.parentID).children = ++sequence
+        view.panel.add(id)
+      }
     } else if (type === "session.deleted") {
       entry.deleted = true
-      summaries.delete(`${serverId}\n${data.sessionID}`)
+      entry.summary = undefined
     } else if (type === "session.usage.updated") {
-      // The event already carries cumulative, per-session spend and usage.
       entry.usage = { cost: data.cost, tokens: data.tokens }
     } else if (type === "session.inbox.delivered") {
       entry.users = ++sequence
+    } else if (type.startsWith("session.step.") || type.startsWith("session.shell.")) {
+      if (!advanced) return
     } else {
       entry.detail = ++sequence
-      if (type.startsWith("session.execution.")) entry.running = type === "session.execution.started"
+      if (execution) entry.running = type === "session.execution.started"
       if (type === "session.revert.committed") {
         entry.users = sequence
         entry.usage = undefined
-        summaries.delete(`${serverId}\n${data.sessionID}`)
+        entry.summary = undefined
       }
     }
-    if (type.startsWith("session.execution.") || type === "session.deleted") {
-      edit(serverId, "").active = ++sequence
-    }
-    changed.Fire()
+    if (lifecycle) view.active = ++sequence
+    if (inHeader) header.Fire()
+    if (inPanel) panel.Fire()
   }
 
   for (const name of [
     "created", "deleted", "usage.updated", "execution.", "inbox.delivered", "revert.committed",
     "renamed", "model.selected", "agent.selected", "metadata.updated",
-  ]) activity.sessionEvent(name).Connect(update)
+    "step.started", "step.first-token", "step.streamed", "shell.",
+  ]) sessionEvent(name).Connect(update)
 
   function retry() {
     epoch++
-    changed.Fire()
+    header.Fire()
+    panel.Fire()
   }
 
   Server.Connected.Connect((up) => {
-    if (!up) return
-    revisions.clear()
+    if (!up || !view) return
+    reset()
     retry()
   })
 
+  function close() {
+    if (!view?.panel) return
+    view.panel = undefined
+    for (const id of revisions.keys()) {
+      if (id !== view.id) revisions.delete(id)
+    }
+  }
+
+  function reset() {
+    view = undefined
+    revisions.clear()
+  }
+
   function read(server, id, expanded) {
-    changed.Version()
-    activity.version()
+    if (view?.server !== server || view.id !== id) {
+      reset()
+      view = { server, id }
+      epoch++
+    } else if (expanded && !view.panel) {
+      epoch++
+    }
+    if (expanded) panel.Version()
+    else header.Version()
     const state = { rows: [], loading: false, error: undefined, retryable: false }
-    const revision = (key) => revisions.get(`${server}\n${key}`) || {}
+    const revision = (key) => revisions.get(key) || {}
     const path = (key) => `/api/session/${Server.EncodeUri(key)}`
     let pending = 0
     let remaining = readLimit
@@ -124,6 +171,7 @@ function createFamily(ctx, activity) {
     function get(url, version) {
       if (!remaining) {
         state.error = "Large family: some sessions or details may be missing."
+        state.retryable = false
         return
       }
       if (pending >= 6) return
@@ -160,10 +208,23 @@ function createFamily(ctx, activity) {
     // Rune's busy flag covers the whole subtree. Only /active distinguishes
     // a running parent from one that just has a running child.
     const busyTree = host.get(root)?.busy
-    const active = busyTree ? get("/api/session/active", revision("").active) : undefined
+    if (busyTree && !view.busy) view.active = ++sequence
+    view.busy = busyTree
+    const active = busyTree ? get("/api/session/active", view.active) : undefined
     const direct = active?.json?.data
+    const known = expanded ? view.panel : view.header
     if (expanded || busyTree) {
-      for (const session of Sessions.List({ server })) host.set(session.id, session)
+      // List watches every session. Use it for discovery, then depend only on
+      // this family. Creation events and child pages supply new IDs.
+      if (known?.has(root)) {
+        for (const key of known) {
+          if (host.has(key)) continue
+          const session = Sessions.Get(key, server)
+          if (session) host.set(key, session)
+        }
+      } else {
+        for (const session of Sessions.List({ server })) host.set(session.id, session)
+      }
     }
     const children = new Map()
     function link(parent, child) {
@@ -190,6 +251,7 @@ function createFamily(ctx, activity) {
         url = `/api/session?cursor=${Server.EncodeUri(result.cursor.next)}&limit=${pageSize}`
       }
       state.error = "Some child sessions may be outside the page limit."
+      state.retryable = false
     }
 
     // Discover the tree before spending any spare reads on user messages.
@@ -210,22 +272,22 @@ function createFamily(ctx, activity) {
     // Keep only the derived fields. An evicted message page must not trigger
     // another GET until delivery, revert, reconnect or an explicit retry.
     let slots = state.loading ? 0 : remaining
-    function summary(key, users) {
-      const cacheKey = `${server}\n${key}`
-      const previous = summaries.get(cacheKey)
-      const version = `${epoch}:${users || 0}`
+    function summary(key, rev) {
+      const previous = rev.summary?.epoch === epoch ? rev.summary : undefined
+      if (!expanded) return previous?.hint || {}
       const available = slots-- > 0
-      if (previous?.version === version) {
+      if (previous && previous.users === rev.users) {
         if (previous.failed) failed()
         return previous.hint
       }
-      if (!available) return state.loading ? previous?.hint || {} : {}
-      const result = get(`${path(key)}/message?type=user&order=asc&limit=${pageSize}`, users)
+      if (!available) {
+        if (!state.loading) state.partial = true
+        return previous?.hint || {}
+      }
+      const result = get(`${path(key)}/message?type=user&order=asc&limit=${pageSize}`, rev.users)
       if (!result || result.status === "loading") return previous?.hint || {}
       const hint = result.status === "ready" ? assignment(result.json?.data) : previous?.hint || {}
-      summaries.delete(cacheKey)
-      summaries.set(cacheKey, { version, hint, failed: result.status === "error" })
-      if (summaries.size > 128) summaries.delete(summaries.keys().next().value)
+      edit(key).summary = { epoch, users: rev.users, hint, failed: result.status === "error" }
       return hint
     }
 
@@ -238,8 +300,7 @@ function createFamily(ctx, activity) {
       const session = host.get(key)
       if (!info && !session) return
       const parentID = info?.parentID || session?.parentId
-      const evidence = expanded && parentID ? summary(key, rev.users) : summaries.get(`${server}\n${key}`)?.hint || {}
-      const hint = info?.fork ? {} : evidence
+      const hint = parentID ? summary(key, rev) : {}
       const agent = label(info?.agent) || label(session?.agent)
       const title = label(info?.title) || label(session?.title)
       const fallback = !title || generic.test(title) || (parentID && title.toLowerCase() === agent?.toLowerCase())
@@ -257,7 +318,7 @@ function createFamily(ctx, activity) {
       const status = session?.status
       const waiting = status === "waiting-permission" || status === "waiting-question"
       // Work inherited by a fork may be older than the fork itself.
-      const work = Math.max(session?.usageCreated ?? -1, evidence.latest ?? -1)
+      const work = Math.max(session?.usageCreated ?? -1, hint.latest ?? -1)
       const clock = time?.busy == null && time?.idle == null && work >= 0
         ? { id: key, usageCreated: work }
         : info || session
@@ -269,7 +330,7 @@ function createFamily(ctx, activity) {
         origin: parentID && (hint.codeMode || meta?.codemodeAgent?.childID === key) ? "Code Mode" : undefined,
         model: model && (variant && variant !== "default" ? `${modelName} · ${variant}` : modelName),
         created: time?.created ?? session?.created,
-        updated: Math.max(activity.time(server, clock), work),
+        updated: Math.max(activity.time(clock, rev.latest), work),
         cost: Number.isFinite(cost) ? cost : undefined,
         tokens: tokens(rev.usage?.tokens ?? info?.tokens),
         handoffs: hint.handoffs,
@@ -304,10 +365,17 @@ function createFamily(ctx, activity) {
         rows.every((row) => row.cost != null)) {
       rows[0].treeCost = rows.reduce((sum, row) => sum + row.cost, 0)
     }
+    for (const key of ancestors) seen.add(key)
+    // Creation can precede both the host index and the updated children page.
+    for (const key of known || []) {
+      if (!revision(key).deleted && (state.loading || !host.has(key))) seen.add(key)
+    }
+    if (expanded) view.panel = seen
+    else view.header = busyTree ? seen : undefined
     return state
   }
 
-  return { read, retry }
+  return { read, retry, close, reset, sessionEvent, observe }
 }
 
 module.exports = { createFamily }

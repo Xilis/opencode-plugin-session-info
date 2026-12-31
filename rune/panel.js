@@ -167,10 +167,10 @@ function createPanel(ctx, family, transcript, open) {
 
   function render(view, props) {
     const id = props.sessionId
-    if (!id || props.active === false) return null
+    const server = servers.Current()
+    if (!id || !server || props.active === false) return null
     const i18n = ctx.GetService("I18n")
     const system = ctx.GetService("System")
-    const server = servers.Current() || "local"
     if (selection && (selection.server !== server || selection.route !== id)) clear()
     changed.Version()
     const state = family.read(server, id, true)
@@ -182,22 +182,19 @@ function createPanel(ctx, family, transcript, open) {
       const selected = !!worker && worker.id === row.id
       return card(i18n, system, row, current, selected, width, view.Handler(() => {
         if (current || (selection && selection.id === row.id)) return clear()
-        if (selection) transcript.clear()
-        selection = { server, route: id, id: row.id }
         const path = []
         for (const item of state.rows) {
           path.length = item.depth
           path.push(item.id)
           if (item === row) break
         }
-        transcript.select(server, path)
+        selection = { server, route: id, id: row.id, path }
         changed.Fire()
       }))
     })
-    if (state.error) {
-      // A capped read can retain the retry flag from an earlier resource error.
-      const retryable = state.retryable && !state.error.startsWith("Large family:")
-      const notice = [ui.text(state.error, {
+    if (state.error || state.partial) {
+      const retryable = state.retryable
+      const notice = [ui.text(state.error || "Large family: some assignments and handoff counts are missing.", {
         role: "alert", color: retryable ? "status-danger-strong" : "text-base",
         size: 13, lineHeight: 20, wrap: true, minW: 0, shrink: true, maxW: Math.max(1, props.width - pad * 2),
       })]
@@ -213,7 +210,8 @@ function createPanel(ctx, family, transcript, open) {
     ])
     if (!worker) return tree
 
-    // Rune 2.6.1 reserves six logical points for the draggable divider.
+    transcript.select(server, selection.path)
+    // Reserve six logical points for the draggable divider.
     const available = Math.max(48, props.height - 6)
     const size = Math.round(available * fraction)
     const minSize = Math.max(24, Math.floor(available * 0.2))
@@ -231,9 +229,10 @@ function createPanel(ctx, family, transcript, open) {
 
   function header(view, props) {
     const id = props.sessionId
-    if (!id || props.active === false) return null
+    const server = servers.Current()
+    if (!id || !server || props.active === false) return null
     const i18n = ctx.GetService("I18n")
-    const state = family.read(servers.Current() || "local", id, false)
+    const state = family.read(server, id, false)
     const row = state.rows.find((item) => item.id === id)
     const running = state.rows.filter((item) => item.role !== "Main" && (item.running ?? (item.status === "running"))).length
     const context = contextUsage(i18n, row?.context)

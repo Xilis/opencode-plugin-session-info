@@ -1,3 +1,5 @@
+const { messageTime } = require("./activity")
+
 // Keep only display data. In particular, never retain inline file bodies, reasoning
 // or provider state from a message page in the plugin VM.
 const pageSize = 24
@@ -50,6 +52,19 @@ function message(raw) {
   return { id: raw.id, type: "assistant", created, agent: raw.agent, parts, error: clip(raw.error?.message) }
 }
 
+function streaming(part) {
+  return part.rev && (part.type === "text" ? !part.ended : part.status === "streaming")
+}
+
+// On opening mid-reply, the snapshot may include some of the first batch of
+// deltas. There are no offsets. Bound the overlap scan until text.ended arrives.
+function joinText(prefix, delta) {
+  if (prefix.startsWith(delta) || prefix.endsWith(delta)) return prefix
+  let overlap = Math.min(prefix.length, delta.length, 1024)
+  while (overlap && !prefix.endsWith(delta.slice(0, overlap))) overlap--
+  return clip(prefix + delta.slice(overlap))
+}
+
 // A GET can race the first token, a tool transition, or a full text. Preserve
 // parts changed since the request, while still backfilling the rest of the step.
 function reconcile(row, live, since) {
@@ -69,16 +84,20 @@ function reconcile(row, live, since) {
     const saved = row.parts[i]
     if (saved && part.open) saved.open = true
     if (!part.rev) continue
-    // Text and tool input deltas are live-only until their end events.
-    if (part.rev <= since) {
-      if (saved?.type === "text" && !saved.text && part.text) row.parts[i] = part
-      if (saved?.status === "streaming" && part.status === "streaming" && !saved.input) row.parts[i] = part
+    if (!saved) {
+      if (part.rev > since || streaming(part)) row.parts.push(part)
       continue
     }
-    if (!saved) row.parts.push(part)
-    else if (part.type === "tool") {
+    if (part.type === "text") {
+      if (part.partial && saved.text) {
+        part.text = joinText(saved.text, part.text)
+        part.partial = false
+      }
+      if (part.ended || part.text.startsWith(saved.text) ||
+          (part.rev > since && !saved.text.startsWith(part.text))) row.parts[i] = part
+    } else if (part.rev > since) {
       row.parts[i] = { ...part, name: part.name || saved.name, input: part.input || saved.input }
-    } else if (part.ended || !saved.text.startsWith(part.text)) row.parts[i] = part
+    } else if (saved.status === "streaming" && streaming(part) && !saved.input) row.parts[i] = part
   }
   return row
 }
@@ -99,7 +118,7 @@ function mergePage(state, page, earlier, since) {
   let latest
   for (let i = page.data.length - 1; i >= 0; i--) {
     const raw = page.data[i]
-    const time = state.activity.messageTime(raw)
+    const time = messageTime(raw)
     if (Number.isFinite(time) && (latest === undefined || time > latest)) latest = time
     const row = message(raw)
     if (row && (!earlier || !current.has(row.id))) incoming.push(reconcile(row, current.get(row.id), since))
@@ -112,7 +131,9 @@ function mergePage(state, page, earlier, since) {
     const ids = new Set(incoming.map((row) => row.id))
     const overlap = state.rows.findIndex((row) => ids.has(row.id))
     const prefix = overlap > 0 ? state.rows.slice(0, overlap) : []
-    const tail = state.rows.slice(prefix.length).filter((row) => !ids.has(row.id) && row.rev > since)
+    const tail = state.rows.slice(prefix.length).filter((row) =>
+      !ids.has(row.id) && (row.rev > since || row.parts?.some(streaming))
+    )
     state.rows = prefix.concat(incoming, tail)
     if (!prefix.length) {
       state.cursor = cursor
@@ -120,7 +141,7 @@ function mergePage(state, page, earlier, since) {
     }
   }
   trim(state)
-  if (latest !== undefined) state.activity.observe(state.server, state.id, latest)
+  if (latest !== undefined) state.family.observe(state.server, state.id, latest)
 }
 
 // The Rune event payload is event.data, not a copy of the SSE envelope.
@@ -166,12 +187,15 @@ function update(state, type, data) {
   const key = text ? `text:${data.ordinal ?? 0}` : `tool:${data.id}`
   let part = row.parts.find((item) => item.key === key)
   if (!part) {
-    part = text ? { key, type: "text", text: "" } : { key, type: "tool", input: "", status: "streaming" }
+    part = text
+      ? { key, type: "text", text: "", partial: type === "session.text.delta" }
+      : { key, type: "tool", input: "", status: "streaming" }
     row.parts.push(part)
   }
   part.rev = row.rev
   switch (type) {
     case "session.text.started":
+      part.partial = false
       part.ended = false
       part.text = ""
       break
@@ -181,6 +205,7 @@ function update(state, type, data) {
       part.text = clip(part.text + data.delta)
       break
     case "session.text.ended":
+      part.partial = false
       part.ended = true
       part.text = clip(data.text)
       break

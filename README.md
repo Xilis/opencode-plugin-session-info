@@ -5,7 +5,7 @@ side panel to follow workers without leaving the main conversation.
 
 ## Install
 
-Use OpenCode Desktop 2.6.7 or later with a matching OpenCode service.
+Use OpenCode Desktop 2.7.0 with the matching OpenCode service.
 Add the following entry to the `plugins` array in your global
 `opencode.json` or `opencode.jsonc`:
 
