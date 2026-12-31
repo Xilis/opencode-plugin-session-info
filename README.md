@@ -6,7 +6,9 @@ without leaving the main conversation.
 
 ## Install
 
-Use OpenCode Desktop 2.6.7 or later with a matching OpenCode service.
+Use OpenCode Desktop 2.7.0 with the matching OpenCode service.
+Session info requires Desktop plugin contract 1.23 or later to start.
+
 Add the following entry to the `plugins` array in your global
 `opencode.json` or `opencode.jsonc`:
 
@@ -27,8 +29,13 @@ Click the header metrics or run `/session-info` to open the panel.
 Select a worker to read its conversation. Choose **Open session** to switch
 to that worker, or **Close** to return to the tree.
 
-If you return to the panel and see only the tree, select the worker
-again to resume the preview.
+While the panel is hidden, Session info stops reading the worker's
+transcript. Show the panel again in the same pane without leaving the
+session to resume the preview. Closing the panel or leaving the session
+clears the selection.
+
+For large session trees, the panel warns you when some sessions,
+assignments, or handoff counts may be missing.
 
 Choose **Projects and worktrees** in the sidebar or command palette to
 find a session by project and directory. The dialog shows progress as
@@ -43,8 +50,8 @@ option stays local to this device.
 If an archived session still appears in **Pinned**, choose **Unpin** on
 each device where it remains pinned.
 
-To show the panel whenever you enter a session, turn on **Automatically
-open Session info** in **Settings > Preferences > Session info**.
+To show the panel when you enter a session on a wide screen, turn on
+**Automatically open Session info** in **Settings > Preferences > Session info**.
 
 ## Upstream tracking
 

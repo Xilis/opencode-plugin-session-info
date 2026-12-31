@@ -50,6 +50,19 @@ function message(raw) {
   return { id: raw.id, type: "assistant", created, agent: raw.agent, parts, error: clip(raw.error?.message) }
 }
 
+function streaming(part) {
+  return part.rev && (part.type === "text" ? !part.ended : part.status === "streaming")
+}
+
+// On opening mid-reply, the snapshot may include some of the first batch of
+// deltas. There are no offsets. Bound the overlap scan until text.ended arrives.
+function joinText(prefix, delta) {
+  if (prefix.startsWith(delta) || prefix.endsWith(delta)) return prefix
+  let overlap = Math.min(prefix.length, delta.length, 1024)
+  while (overlap && !prefix.endsWith(delta.slice(0, overlap))) overlap--
+  return clip(prefix + delta.slice(overlap))
+}
+
 // A GET can race the first token, a tool transition, or a full text. Preserve
 // parts changed since the request, while still backfilling the rest of the step.
 function reconcile(row, live, since) {
@@ -69,16 +82,22 @@ function reconcile(row, live, since) {
     const saved = row.parts[i]
     if (saved && part.open) saved.open = true
     if (!part.rev) continue
-    // Text and tool input deltas are live-only until their end events.
-    if (part.rev <= since) {
-      if (saved?.type === "text" && !saved.text && part.text) row.parts[i] = part
-      if (saved?.status === "streaming" && part.status === "streaming" && !saved.input) row.parts[i] = part
+    if (!saved) {
+      if (part.rev > since || streaming(part)) row.parts.push(part)
       continue
     }
-    if (!saved) row.parts.push(part)
-    else if (part.type === "tool") {
+    if (part.type === "text") {
+      if (part.partial && saved.text) {
+        part.text = part.rev <= since && saved.text.includes(part.text)
+          ? saved.text
+          : joinText(saved.text, part.text)
+        part.partial = false
+      }
+      if (part.ended || part.text.startsWith(saved.text) ||
+          (part.rev > since && !saved.text.startsWith(part.text))) row.parts[i] = part
+    } else if (part.rev > since) {
       row.parts[i] = { ...part, name: part.name || saved.name, input: part.input || saved.input }
-    } else if (part.ended || !saved.text.startsWith(part.text)) row.parts[i] = part
+    } else if (saved.status === "streaming" && streaming(part) && !saved.input) row.parts[i] = part
   }
   return row
 }
@@ -114,7 +133,12 @@ function mergePage(state, page, earlier, since) {
     // Live events can skip messages, and a short page reaches the beginning.
     const overlap = cursor ? state.rows.findIndex((row) => row.paged && row.id === incoming[0]?.id) : -1
     const prefix = overlap > 0 ? state.rows.slice(0, overlap) : []
-    const tail = state.rows.slice(prefix.length).filter((row) => !ids.has(row.id) && row.rev > since)
+    const tail = state.rows.slice(prefix.length).filter((row) => {
+      if (ids.has(row.id)) return false
+      if (row.rev > since) return true
+      // A full page can push a previously loaded reply into older history.
+      return (!cursor || !row.paged) && row.parts?.some(streaming)
+    })
     state.rows = prefix.concat(incoming, tail)
     if (!prefix.length) {
       state.cursor = cursor
@@ -169,12 +193,15 @@ function update(state, type, data) {
   const key = text ? `text:${data.ordinal ?? 0}` : `tool:${data.id}`
   let part = row.parts.find((item) => item.key === key)
   if (!part) {
-    part = text ? { key, type: "text", text: "" } : { key, type: "tool", input: "", status: "streaming" }
+    part = text
+      ? { key, type: "text", text: "", partial: type === "session.text.delta" }
+      : { key, type: "tool", input: "", status: "streaming" }
     row.parts.push(part)
   }
   part.rev = row.rev
   switch (type) {
     case "session.text.started":
+      part.partial = false
       part.ended = false
       part.text = ""
       break
@@ -184,6 +211,7 @@ function update(state, type, data) {
       part.text = clip(part.text + data.delta)
       break
     case "session.text.ended":
+      part.partial = false
       part.ended = true
       part.text = clip(data.text)
       break

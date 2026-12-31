@@ -3,7 +3,7 @@ const { createPicker } = require("./picker")
 const { createChoices } = require("./choices")
 
 /** @param {WindowContext} ctx */
-function registerNavigation(ctx, activity) {
+function registerNavigation(ctx) {
   const changed = ctx.CreateSignal()
   const dialog = ctx.GetService("Dialog")
   const app = ctx.GetService("App")
@@ -102,7 +102,7 @@ function registerNavigation(ctx, activity) {
 
     job.task = task.spawn(async () => {
       try {
-        await createPicker(ctx, activity, active, choices.choose, load).projects(title)
+        await createPicker(ctx, active, choices.choose, load).projects(title)
       } catch {
         if (active()) toast.Error("Could not load projects and worktrees")
       } finally {

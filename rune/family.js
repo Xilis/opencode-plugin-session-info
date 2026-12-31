@@ -50,7 +50,10 @@ function createFamily(ctx, activity) {
   const summaries = new Map()
   let epoch = 0
   let sequence = 0
-  let listVersion = 0
+  let busy = false
+  let activeVersion = 0
+  let runningFamily
+  const parents = new Map()
 
   function edit(server, id) {
     const key = `${server}\n${id}`
@@ -66,12 +69,16 @@ function createFamily(ctx, activity) {
     const entry = edit(serverId, data.sessionID)
     if (type === "session.created") {
       entry.deleted = false
-      if (data.parentID) edit(serverId, data.parentID).children = ++sequence
+      if (data.parentID) {
+        entry.parent = data.parentID
+        edit(serverId, data.parentID).children = ++sequence
+      }
     } else if (type === "session.deleted") {
       entry.deleted = true
-      // Deletes carry no parent ID. Refresh the visible lists independently
-      // of the bounded tombstone that hides stale rows while they load.
-      listVersion++
+      // Deletes omit parentID. Refresh just the page set that contained this
+      // worker, keeping the tombstone while Rune returns a stale body.
+      const parent = parents.get(data.sessionID) || entry.parent
+      if (parent) edit(serverId, parent).children = ++sequence
       summaries.delete(`${serverId}\n${data.sessionID}`)
     } else if (type === "session.usage.updated") {
       // The event already carries cumulative, per-session spend and usage.
@@ -87,10 +94,9 @@ function createFamily(ctx, activity) {
         summaries.delete(`${serverId}\n${data.sessionID}`)
       }
     }
-    if (type.startsWith("session.execution.") || type === "session.deleted" || type === "session.created") {
-      edit(serverId, "").active = ++sequence
-    }
-    activity.invalidate()
+    const lifecycle = type.startsWith("session.execution.") || type === "session.deleted" || type === "session.created"
+    if (lifecycle) activeVersion = ++sequence
+    activity.invalidate(data.sessionID, lifecycle)
   }
 
   for (const name of [
@@ -100,14 +106,29 @@ function createFamily(ctx, activity) {
 
   function retry() {
     epoch++
+    runningFamily = undefined
     activity.invalidate()
   }
 
   // Events may have been missed while the panel or connection was inactive.
-  function resume() {
+  function reset(panelOnly = false) {
+    // The header can keep observing the current session while the panel is
+    // hidden. Its usage survives stale bodies until a fresh response arrives.
+    const current = activity.reset(panelOnly)
+    const key = current && `${current.server}\n${current.id}`
+    const usage = revisions.get(key)?.usage
     revisions.clear()
+    if (usage) revisions.set(key, { usage })
     summaries.clear()
-    retry()
+    parents.clear()
+    runningFamily = undefined
+    busy = false
+    epoch++
+  }
+
+  function resume({ panelOnly = false } = {}) {
+    reset(panelOnly)
+    activity.invalidate()
   }
 
   Server.Connected.Connect((up) => {
@@ -115,9 +136,9 @@ function createFamily(ctx, activity) {
   })
 
   function read(server, id, expanded) {
-    activity.watch(server, id, expanded)
+    if (activity.watch(server, id, expanded)) reset()
     activity.version()
-    const state = { rows: [], tree: undefined, loading: false, error: undefined, retryable: false }
+    const state = { rows: [], tree: undefined, loading: false, partial: false, error: undefined, retryable: false }
     const revision = (key) => revisions.get(`${server}\n${key}`) || {}
     const path = (key) => `/api/session/${Server.EncodeUri(key)}`
     let pending = 0
@@ -174,7 +195,6 @@ function createFamily(ctx, activity) {
     let root = id
     while (true) {
       ancestors.add(root)
-      activity.include(root)
       const session = Sessions.Get(root, server)
       if (session) host.set(root, session)
       if (root === id || (expanded && (!session?.parentId || revision(root).detail))) detail(root)
@@ -186,22 +206,33 @@ function createFamily(ctx, activity) {
     // Rune's busy flag covers the whole subtree. Only /active distinguishes
     // a running parent from one that just has a running child.
     const busyTree = host.get(root)?.busy
-    const active = busyTree ? get("/api/session/active", revision("").active) : undefined
+    if (busyTree && !busy) activeVersion = ++sequence
+    busy = busyTree
+    const active = busyTree ? get("/api/session/active", activeVersion) : undefined
     const direct = active?.json?.data
+    let cacheHeader = false
     if (!expanded && direct) {
-      // A busy header needs only the ancestry of actively running sessions.
-      for (let key of Object.keys(direct)) {
+      // Resolve ancestry once per active response. Later header redraws only
+      // subscribe to this family. Retry IDs the host hasn't indexed yet.
+      const known = runningFamily?.root === root && runningFamily.version === activeVersion
+      cacheHeader = !known && active.status === "ready"
+      for (let key of known ? runningFamily.ids : Object.keys(direct)) {
         while (key && !host.has(key)) {
           const session = Sessions.Get(key, server)
-          if (!session) break
+          if (!session) {
+            cacheHeader = false
+            break
+          }
           host.set(key, session)
           key = session.parentId
         }
       }
     }
     const children = new Map()
+    if (expanded) parents.clear()
     function link(parent, child) {
       if (!parent || revision(child).deleted) return
+      if (expanded) parents.set(child, parent)
       if (!children.has(parent)) children.set(parent, new Set())
       children.get(parent).add(child)
     }
@@ -213,7 +244,7 @@ function createFamily(ctx, activity) {
     function listChildren(key, version) {
       let url = `/api/session?parentID=${Server.EncodeUri(key)}&limit=${pageSize}`
       for (let page = 0; page < 4; page++) {
-        const result = get(url, `${listVersion}:${version || 0}`)
+        const result = get(url, version)
         const pageData = result?.json
         if (!Array.isArray(pageData?.data)) return
         for (const item of pageData.data) {
@@ -237,7 +268,19 @@ function createFamily(ctx, activity) {
       if (!ancestors.has(key) && rev.detail) detail(key)
       for (const child of children.get(key) || []) discover(child)
     }
-    if (expanded) discover(root)
+    if (expanded) {
+      discover(root)
+      // Join indexed workers after discovery so provisional rows cost no
+      // extra child pages. Never enumerate the server's other sessions.
+      for (const key of activity.pendingMembers(state.loading)) {
+        if (ancestors.has(key) || raw.has(key) || revision(key).deleted) continue
+        const session = Sessions.Get(key, server)
+        if (!session) continue
+        host.set(key, session)
+        link(session.parentId, key)
+      }
+    }
+    for (const key of ancestors) activity.include(key)
 
     // Keep only the derived fields. An evicted message page must not trigger
     // another GET until delivery, revert, reconnect or an explicit retry.
@@ -251,7 +294,10 @@ function createFamily(ctx, activity) {
         if (previous.failed) failed()
         return previous.hint
       }
-      if (!available) return state.loading ? previous?.hint || {} : {}
+      if (!available) {
+        if (!state.loading) state.partial = true
+        return state.loading ? previous?.hint || {} : {}
+      }
       const result = get(`${path(key)}/message?type=user&order=asc&limit=${pageSize}`, users)
       if (!result || result.status === "loading") return previous?.hint || {}
       const hint = result.status === "ready" ? assignment(result.json?.data) : previous?.hint || {}
@@ -269,7 +315,7 @@ function createFamily(ctx, activity) {
       const info = raw.get(key)?.info
       // Parent-filtered pages discover siblings. Read native status only
       // for those rows; listing the host index subscribes to every session.
-      const session = expanded && !ancestors.has(key) ? Sessions.Get(key, server) : host.get(key)
+      const session = expanded && !ancestors.has(key) && !host.has(key) ? Sessions.Get(key, server) : host.get(key)
       if (!info && !session) return
       activity.include(key)
       const parentID = info?.parentID || session?.parentId
@@ -335,6 +381,7 @@ function createFamily(ctx, activity) {
     }
     const tree = collect(root, 0) || (id !== root ? collect(id, 0) : undefined)
     if (expanded) state.tree = tree
+    else if (cacheHeader) runningFamily = { root, version: activeVersion, ids: seen }
     if (tree) append(tree)
     const rows = state.rows
     if (expanded && rows.length > 1 && !rows[0].parentID && !state.loading && !state.error &&

@@ -152,7 +152,7 @@ function createPanel(ctx, family, transcript, activity, tab, open) {
   let selection = null
   let fraction = 0.5
   let windowVisible = true
-  let panelState = "new"
+  let owner
   let composer
 
   function withdraw() {
@@ -179,24 +179,35 @@ function createPanel(ctx, family, transcript, activity, tab, open) {
 
   function clear() {
     if (!selection) return
+    if (!selection.paused) transcript.clear()
     selection = null
-    transcript.clear()
     changed.Fire()
   }
 
-  function hide() {
+  // Only a hidden desktop tab can resume. Drop all live work, including
+  // handlers from this appearance of the pane, and keep just the worker ID.
+  function hide(remember = true) {
     withdraw()
-    if (panelState !== "visible") return
-    panelState = "hidden"
+    if (selection && !selection.paused) {
+      selection.paused = true
+      transcript.clear()
+    }
+    if (!remember || owner?.pane === "mobile") selection = null
+    if (!owner?.visible) return
+    owner.visible = false
     activity.hidePanel()
-    // Invalidate the retained panel even when there was no transcript.
-    if (selection) clear()
-    else changed.Fire()
+    changed.Fire()
+  }
+
+  function close(props) {
+    if (props?.sessionId && props.sessionId !== owner?.id) return
+    if (props?.pane && props.pane !== owner?.pane) return
+    hide(false)
   }
 
   function leave() {
-    hide()
-    panelState = "new"
+    hide(false)
+    owner = undefined
     if (activity.clearWatch() && windowVisible) family.resume()
   }
 
@@ -218,23 +229,47 @@ function createPanel(ctx, family, transcript, activity, tab, open) {
     return server === serverKey(route.server) ? server : null
   }
 
+  function panelStatus(id, mobile) {
+    if (mobile !== layout.Narrow()) return "closed"
+    return mobile ? "visible" : layout.PanelState(tab, id)
+  }
+
   function render(view, props) {
     changed.Version()
     const id = props.sessionId
     const server = currentServer(id)
-    const panelVisible = () => props.placement === "mobile" || layout.PanelState(tab, id) === "visible"
-    if (!server || props.active === false || !panelVisible()) {
-      hide()
+    const mobile = props.placement === "mobile"
+    const pane = mobile ? "mobile" : props.pane ?? "side"
+    if (owner && currentServer(owner.id) !== owner.server) leave()
+    if (!server) return null
+    const same = owner?.id === id && owner.server === server && owner.pane === pane
+    const status = panelStatus(id, mobile)
+    if (props.active === false || status !== "visible") {
+      if (same) hide(status !== "closed")
       return null
     }
-    if (props.placement === "mobile" && layout.Narrow()) watchComposer(id, server)
+    if (owner && !same) hide(false)
+    if (mobile) watchComposer(id, server)
     else withdraw()
-    const canAct = () => panelState === "visible" && server === currentServer(id) && panelVisible()
+    if (!owner?.visible) {
+      if (owner) family.resume({ panelOnly: true })
+      owner = { server, id, pane, visible: true }
+    }
+    const shown = owner
+    function canAct() {
+      if (owner !== shown || !shown.visible) return false
+      if (server !== currentServer(id)) {
+        leave()
+        return false
+      }
+      const status = panelStatus(id, mobile)
+      if (status === "visible") return true
+      // A queued action can observe a hide before the next header render.
+      hide(status !== "closed")
+      return false
+    }
     const i18n = ctx.GetService("I18n")
     const system = ctx.GetService("System")
-    if (selection && (selection.server !== server || selection.route !== id)) clear()
-    if (panelState === "hidden") family.resume()
-    panelState = "visible"
     const state = family.read(server, id, true)
     const worker = selection && state.rows.find((row) => row.id === selection.id)
     if (!worker && !state.loading && !state.error) clear()
@@ -242,15 +277,26 @@ function createPanel(ctx, family, transcript, activity, tab, open) {
     const content = branches(state, props.width - pad * 2, (row, width, path) => {
       const current = row.id === id
       const selected = !!worker && worker.id === row.id
+      // The family may still be loading on the first render after a hide.
+      // Resume once the worker and its current ancestry are available.
+      if (selected && selection.paused) {
+        selection.paused = false
+        transcript.select(server, path, canAct, true)
+      }
       return card(i18n, system, row, current, selected, width, view.Handler(() => {
         if (!canAct()) return
         if (current || (selection && selection.id === row.id)) return clear()
-        if (selection) transcript.clear()
-        selection = { server, route: id, id: row.id }
-        transcript.select(server, path)
+        if (selection && !selection.paused) transcript.clear()
+        selection = { id: row.id, paused: false }
+        transcript.select(server, path, canAct)
         changed.Fire()
       }))
     })
+    if (state.partial) {
+      content.unshift(ui.text("Large family: some assignments and handoff counts are missing.", muted, {
+        w: "full", wrap: true,
+      }))
+    }
     if (state.error) {
       const { retryable } = state
       const notice = [ui.text(state.error, {
@@ -269,7 +315,7 @@ function createPanel(ctx, family, transcript, activity, tab, open) {
     ])
     if (!worker) return tree
 
-    // Rune 2.6.1 reserves six logical points for the draggable divider.
+    // Reserve six logical points for the draggable divider.
     const available = Math.max(48, props.height - 6)
     const size = Math.round(available * fraction)
     const minSize = Math.max(24, Math.floor(available * 0.2))
@@ -279,6 +325,7 @@ function createPanel(ctx, family, transcript, activity, tab, open) {
     return ui.splitPane({
       key: "session-transcript", dir: "vertical", size, minSize, maxSize: available - minSize,
       onResize: view.Handler((event) => {
+        if (!canAct()) return
         fraction = Math.max(0.2, Math.min(0.8, event.size / available))
         changed.Fire()
       }),
@@ -295,8 +342,9 @@ function createPanel(ctx, family, transcript, activity, tab, open) {
     // is reactive here; narrow drawers render independently of the side strip.
     if (!layout.Narrow()) {
       withdraw()
-      if (layout.PanelState(tab, id) !== "visible") hide()
-    }
+      const status = layout.PanelState(tab, id)
+      if (owner?.pane === "mobile" || status !== "visible") hide(status !== "closed")
+    } else if (owner?.pane !== "mobile") hide(false)
     const i18n = ctx.GetService("I18n")
     const state = family.read(server, id, false)
     const row = state.rows.find((item) => item.id === id)
@@ -326,7 +374,7 @@ function createPanel(ctx, family, transcript, activity, tab, open) {
     ])
   }
 
-  return { render, header, currentServer, hide, leave, setWindowVisible, get windowVisible() { return windowVisible } }
+  return { render, header, currentServer, hide, close, leave, setWindowVisible, get windowVisible() { return windowVisible } }
 }
 
 module.exports = { createPanel }

@@ -1,4 +1,5 @@
 const { readiness, connection } = require("./servers")
+const { persistedTime } = require("./activity")
 const { timestamp } = require("./time")
 
 const navigation = "Session navigation"
@@ -61,7 +62,7 @@ function folders(entries, projects) {
 }
 
 /** @param {WindowContext} ctx */
-function createPicker(ctx, activity, active, choose, load) {
+function createPicker(ctx, active, choose, load) {
   const servers = ctx.GetService("Servers")
   const server = ctx.GetService("Server")
   const toast = ctx.GetService("Toast")
@@ -108,7 +109,7 @@ function createPicker(ctx, activity, active, choose, load) {
           project: info.projectID,
           directory: info.location.directory,
           title: info.title?.trim() || `Untitled session (${info.id})`,
-          time: activity.time(key, info),
+          time: persistedTime(info.time),
         })
       }
       progress(++pages, entries.size)

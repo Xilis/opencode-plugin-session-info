@@ -117,6 +117,9 @@ function createTranscript(ctx, activity) {
     const path = `/api/session/${Server.EncodeUri(state.id)}/message?limit=${pageSize}&${query}`
     state.error = undefined
     state.request = task.spawn(async () => {
+      // The pane can hide between a render and its deferred read, before
+      // the header observes the new panel state.
+      if (selected !== state || state.generation !== generation || !state.canAct()) return
       try {
         const response = await Server.RequestAsync("GET", path, null, {
           server: state.server, timeout: 20, headers: { "x-opencode-capabilities": "experimental-media-uri" },
@@ -185,14 +188,14 @@ function createTranscript(ctx, activity) {
     })
   }
 
-  function select(server, path) {
+  function select(server, path, canAct = () => true, resume = false) {
     if (disposed) return
     const id = path.at(-1)
     if (selected && selected.server === server && selected.id === id) return
     cancelOpen()
     clear()
     if (!server || !id) return
-    const state = { server, id, path, activity, rows: [], rev: 0, generation: 0, scroll: ++scrollKey, follow: true }
+    const state = { server, id, path, activity, canAct, rows: [], rev: 0, generation: 0, scroll: ++scrollKey, follow: true }
     selected = state
     // Activity shares each prefix. Listen only for the selected preview.
     state.events = [
@@ -202,7 +205,9 @@ function createTranscript(ctx, activity) {
     state.events.push(Server.Connected.Connect((up) => {
       if (selected === state && up) resync(state)
     }))
-    load(state, false)
+    // Resume happens during render. Use the same deferred read as reconnect.
+    if (resume) state.pendingSince = state.rev
+    else load(state, false)
   }
 
   function render(view, props) {
@@ -219,13 +224,13 @@ function createTranscript(ctx, activity) {
         load(state, false)
       })
     }
-    const version = `${changed.Version()}:${props.width}:${props.height}:${props.title}:${view.dark}`
+    const version = `${state.scroll}:${changed.Version()}:${props.width}:${props.height}:${props.title}:${view.dark}`
     return view.Memo("worker-transcript", version, () => {
       const I18n = ctx.GetService("I18n")
       const system = ctx.GetService("System")
       const generation = state.generation
       const handle = (action) => view.Handler((event) => {
-        if (selected === state && state.generation === generation) action(event)
+        if (selected === state && state.generation === generation && state.canAct()) action(event)
       })
       const padding = 10
       const contentWidth = Math.max(1, props.width - 2 * padding)

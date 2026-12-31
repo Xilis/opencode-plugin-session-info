@@ -80,8 +80,6 @@ function registerArchive(ctx) {
     },
   })
 
-  // Older hosts still load newer minor contracts, but 1.22 runs row actions on the active server.
-  if (Number(ctx.contract.split(".")[1]) < 23) return
   ctx.AddMenuItem({
     menu: "session.row",
     id: "archive",

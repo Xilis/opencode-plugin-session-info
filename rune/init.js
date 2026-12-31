@@ -16,6 +16,10 @@ const setting = {
 }
 
 module.exports = plugin.defineWindow((ctx) => {
+  // Earlier hosts run row actions on the active server, even for a remote row.
+  const version = /^1\.([1-9]\d*)$/.exec(ctx.contract)
+  if (!version || Number(version[1]) < 23) throw new Error("Session info requires Desktop contract 1.23 or later")
+
   const app = ctx.GetService("App")
   const sessions = ctx.GetService("Sessions")
   const layout = ctx.GetService("Layout")
@@ -45,7 +49,7 @@ module.exports = plugin.defineWindow((ctx) => {
     render: panel.render,
     onClose(props) {
       if (panel.currentServer(props?.sessionId)) handled = true
-      panel.hide()
+      panel.close(props)
     },
   })
   ctx.AddSlot({ id: "metrics", at: "session.header", render: panel.header })
@@ -85,7 +89,7 @@ module.exports = plugin.defineWindow((ctx) => {
     },
   })
 
-  registerNavigation(ctx, activity)
+  registerNavigation(ctx)
   registerArchive(ctx)
 
   function enter() {
